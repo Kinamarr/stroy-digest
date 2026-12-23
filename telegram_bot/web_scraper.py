@@ -774,64 +774,73 @@ def match_industry(text: str) -> list:
 
 
 def scrape_nornickel() -> list:
-    """Пресс-релизы Норникеля о проектах, строительстве, инвестициях."""
+    """Пресс-релизы Норникеля о проектах, строительстве, инвестициях.
+    С 2026 г. новости на nornickel.ru/news-and-media/press-releases-and-news/ — список лежит
+    в самой странице данными ("news":{"items":[...]}), ссылками в разметке его нет."""
+    import json
+    from datetime import datetime, timezone, timedelta
     results = []
-    base = 'https://www.nornickel.ru'
-    seen = set()
-    # Пробуем несколько вариантов URL
-    for path in ['/press-center/news/', '/company/press-center/news/', '/media/news/']:
-        try:
-            r = _get(f'{base}{path}')
-            if r.status_code != 200:
+    base = 'https://nornickel.ru'
+    try:
+        r = _get(f'{base}/news-and-media/press-releases-and-news/')
+        i = r.text.find('"news":{"items":')
+        if r.status_code != 200 or i < 0:
+            print(f'    Норникель: страница новостей не та (код {r.status_code}) — проверить адрес')
+            return results
+        items, _ = json.JSONDecoder().raw_decode(r.text[i + len('"news":{"items":'):])
+        for x in items:
+            title = (x.get('name') or '').strip()
+            prev = BeautifulSoup(x.get('previewText') or '', 'html.parser').get_text(' ', strip=True)
+            text = title + ('. ' + prev if prev else '')
+            matched = match_broad(text) or match_industry(text)
+            if len(title) < 10 or not matched:
                 continue
-            soup = BeautifulSoup(r.text, 'html.parser')
-            for a in soup.find_all('a', href=re.compile(r'/(press-center|media|news)/\d')):
-                href = a['href']
-                link = f'{base}{href}' if href.startswith('/') else href
-                if link in seen:
-                    continue
-                title = a.get_text(strip=True)
-                if len(title) < 10:
-                    continue
-                matched = match_broad(title) or match_industry(title)
-                if not matched:
-                    continue
-                seen.add(link)
-                results.append(_make('Норникель', 'nornickel', title, link, '', matched))
-            if results:
-                break
-        except Exception as e:
-            print(f'    Норникель {path}: {e}')
+            ts = x.get('activeFrom')
+            day = datetime.fromtimestamp(int(ts), timezone(timedelta(hours=3))).strftime('%Y-%m-%d') if str(ts).isdigit() else ''
+            results.append(_make('Норникель', 'nornickel', text, base + x.get('detailPageUrl', ''), day, matched))
+    except Exception as e:
+        print(f'    Норникель: {e}')
     print(f'    Норникель: {len(results)} статей')
     return results
 
 
+RH_WORK = ('строительств', 'строит', 'возвед', 'реконструкц', 'модернизац', 'капремонт', 'капитальн', 'ремонт',
+           'ввод', 'ввел', 'ввёл', 'запуст', 'закупк', 'тендер', 'конкурс', 'проектир', 'гидроизоляц')
+RH_OBJ = ('гэс', 'гаэс', 'тэц', 'тэс', 'грэс', 'гидроагрегат', 'плотин', 'водосброс', 'гидроузел', 'котельн',
+          'подстанц', 'энергоблок', 'электростанц', 'станци', 'дамб', 'водохранилищ')
+
+
 def scrape_rushydro() -> list:
-    """Пресс-релизы РусГидро о строительстве ГЭС и объектов энергетики."""
+    """Новости РусГидро о строительстве ГЭС и объектов энергетики.
+    Сайт rushydro.ru показывает программам проверку «я не робот» (обходить её не будем),
+    поэтому читаем открытую ленту официального Телеграм-канала t.me/s/rushydro_official —
+    туда выкладывают те же пресс-релизы."""
     results = []
-    base = 'https://www.rushydro.ru'
-    seen = set()
     try:
-        r = _get(f'{base}/press/news/')
-        if r.status_code != 200:
-            print(f'    РусГидро: HTTP {r.status_code}')
-            return []
+        r = _get('https://t.me/s/rushydro_official')
         soup = BeautifulSoup(r.text, 'html.parser')
-        for a in soup.find_all('a', href=re.compile(r'/press/news/')):
-            href = a['href']
-            if href.endswith('/news/') or href == '/press/news/':
+        wraps = soup.find_all('div', class_='tgme_widget_message_wrap')
+        if r.status_code != 200 or not wraps:
+            print(f'    РусГидро: лента канала не открылась (код {r.status_code})')
+            return results
+        for w in wraps:
+            t_el = w.find('div', class_='tgme_widget_message_text')
+            if not t_el:
                 continue
-            link = f'{base}{href}' if href.startswith('/') else href
-            if link in seen:
+            text = t_el.get_text(separator='\n').strip()
+            # в канале много поздравлений и просветительских постов — берём только стройку/ремонт/закупки
+            # с конкретным объектом энергетики
+            low = text.lower()
+            work = [k for k in RH_WORK if k in low]
+            obj = [k for k in RH_OBJ if re.search(r'(?<![а-яё])' + k, low)]
+            if len(text) < 30 or not work or not obj or any(k in low for k in ('поздрав', 'с днём', 'с днем')):
                 continue
-            title = a.get_text(strip=True)
-            if len(title) < 10:
-                continue
-            matched = match_broad(title) or match_industry(title)
-            if not matched:
-                continue
-            seen.add(link)
-            results.append(_make('РусГидро', 'rushydro', title, link, '', matched))
+            matched = work[:2] + obj[:2]
+            link_el = w.find('a', class_='tgme_widget_message_date')
+            time_el = w.find('time')
+            results.append(_make('РусГидро', 'rushydro', text,
+                                 link_el['href'] if link_el else 'https://t.me/rushydro_official',
+                                 time_el.get('datetime', '')[:10] if time_el else '', matched))
     except Exception as e:
         print(f'    РусГидро: {e}')
     print(f'    РусГидро: {len(results)} статей')
